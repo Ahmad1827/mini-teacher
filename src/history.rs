@@ -1,246 +1,221 @@
 //! VS Code keeps a copy of every file you save ("Local History"), on Windows and inside WSL.
-//! Reading those copies counts what was saved in VS Code, and nothing that other programs write.
+//! Comparing each new copy with the one before shows what was saved, from now on: older copies are
+//! only there to compare with.
 //!
 //! Layout: History/<one folder per file>/<random>.<ext>, plus entries.json naming the real file.
-use crate::lines::{fingerprint, is_code, Text};
-use serde::{Deserialize, Serialize};
+use crate::{
+    lines::{is_code, split, Text},
+    typing::{shows, Typing},
+};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    sync::Mutex,
+    time::{Duration, Instant, SystemTime},
 };
 
-/// More new lines than this in one save were pasted or written by an AI. Someone who types saves far
-/// less at a time: autosave is on by default, and VS Code starts a new copy after a 10 second pause.
-const LUMP: usize = 30;
-/// A file's first save may hold old code. Only a tiny one is surely new.
-const NEW_FILE: usize = 10;
 /// VS Code may rewrite the newest copy for a while without its folder looking changed.
 const WARM: Duration = Duration::from_secs(120);
-const SLACK_MS: i64 = 120_000;
+/// How long one scan may spend on finding out which folder belongs to which file.
+const LOOKUP: Duration = Duration::from_millis(100);
+/// A copy shows up within a second or so of the save. An open file that is still different after this
+/// long was not changed by VS Code.
+const PATIENCE: Duration = Duration::from_secs(2);
 const MAX_BYTES: u64 = 1_000_000;
 
-/// How far a shelf has been read: file times, in milliseconds.
-#[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Mark {
-    upto: i64,
-    files: BTreeMap<String, Seen>,
-}
-
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
-struct Seen {
-    /// The newest copy that was read; 0 if the folder holds no code.
-    last: i64,
-    /// The folder's own time back then. It changes when a copy is added.
-    stamp: i64,
-}
-
-impl Mark {
-    pub fn is_new(&self) -> bool {
-        self.upto == 0
-    }
-}
-
-struct Saved {
-    at: i64,
-    id: String,
-    /// Already here if it came in a bundle.
-    text: Option<Vec<u8>>,
-}
-
 pub struct Save {
-    pub at: i64,
+    pub file: String,
+    /// Typed by hand.
     pub lines: u32,
+    /// Everything else: pasted, or written by a program.
     pub pasted: u32,
-    pub folder: PathBuf,
 }
 
 pub struct Shelf {
     root: PathBuf,
-    /// Copies fetched in one go, by folder. Reading thousands of small files from WSL is slow.
-    bundle: HashMap<String, Vec<Saved>>,
-    settled: bool,
-    /// Folders that had to be read one by one.
-    listed: usize,
+    /// What to put before a path in entries.json to open that file from here.
+    disk: String,
+    /// When each folder last got a new copy. None until the first look.
+    stamps: Option<HashMap<String, SystemTime>>,
     warm: HashMap<String, Instant>,
     texts: HashMap<String, Text>,
-    /// The newest save seen in a sweep that is not finished yet.
-    newest: i64,
-}
-
-pub struct Found {
-    pub saves: Vec<Save>,
-    /// Time ran out; scan again for the rest.
-    pub more: bool,
+    /// The newest copy that was read of each file, so that it is not read again for nothing.
+    read: HashMap<String, (SystemTime, PathBuf)>,
+    /// The real file of each folder, and the folders still to be looked up.
+    files: HashMap<String, PathBuf>,
+    unknown: Vec<(SystemTime, String)>,
+    /// Open files that are not what VS Code saved last.
+    odd: HashMap<String, Vec<String>>,
+    /// When the open files were last looked at, and how long to wait in between.
+    looked: Option<Instant>,
+    patience: Duration,
 }
 
 impl Shelf {
-    pub fn new(root: PathBuf) -> Self {
-        Shelf { root, bundle: HashMap::new(), settled: false, listed: 0, warm: HashMap::new(), texts: HashMap::new(), newest: 0 }
+    pub fn new(root: PathBuf, disk: impl Into<String>) -> Self {
+        let (warm, texts, read, files) = Default::default();
+        Shelf { root, disk: disk.into(), stamps: None, warm, texts, read, files, unknown: Vec::new(), odd: HashMap::new(), looked: None, patience: PATIENCE }
     }
 
-    /// Use a tar file of the whole shelf instead of reading it bit by bit.
-    pub fn unpack(&mut self, tar: &[u8]) {
-        self.bundle = untar(tar);
-    }
-
-    /// What was saved since the mark, latest files first. Stops early when it has taken too long.
-    pub fn scan(&mut self, mark: &mut Mark, budget: Duration) -> io::Result<Found> {
-        let began = Instant::now();
-        let mut found = Found { saves: Vec::new(), more: false };
-        self.warm.retain(|_, t| t.elapsed() < WARM);
-        let mut changed = Vec::new();
+    /// What was saved since the last scan. The first one finds nothing: it is where counting starts.
+    pub fn scan(&mut self, typing: &Mutex<Typing>) -> io::Result<Vec<Save>> {
+        let mut now = HashMap::new();
         for entry in fs::read_dir(&self.root)?.flatten() {
-            let Ok(meta) = entry.metadata() else { continue };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let stamp = millis(meta.modified());
-            let seen = mark.files.get(&name);
-            // The newest copies may have been rewritten since the last run.
-            let fresh = !self.settled && !mark.is_new() && seen.is_some_and(|s| s.last > 0 && s.last > mark.upto - 5 * SLACK_MS);
-            if meta.is_dir() && (seen.is_none_or(|s| s.stamp != stamp) || fresh || self.warm.contains_key(&name)) {
-                changed.push((stamp, name));
+            if let Some(at) = entry.metadata().ok().filter(|m| m.is_dir()).and_then(|m| m.modified().ok()) {
+                now.insert(entry.file_name().to_string_lossy().into_owned(), at);
             }
         }
-        changed.sort_by(|a, b| b.cmp(a));
-        for (stamp, name) in changed {
-            if began.elapsed() > budget {
-                found.more = true;
-                return Ok(found);
+        self.warm.retain(|_, t| t.elapsed() < WARM);
+        let mut saves = Vec::new();
+        let changed: Vec<String> = match &self.stamps {
+            None => {
+                self.unknown = now.iter().map(|(name, at)| (*at, name.clone())).collect();
+                self.unknown.sort();
+                Vec::new()
             }
-            // Not remembered on failure, so it is tried again.
-            if let Ok(last) = self.file(&self.root.join(&name), &name, mark, &mut found.saves) {
-                mark.files.insert(name, Seen { last, stamp });
-                self.newest = self.newest.max(last);
+            Some(before) => now.keys().filter(|n| before.get(*n) != now.get(*n) || self.warm.contains_key(*n)).cloned().collect(),
+        };
+        for name in changed {
+            match self.folder(&name, typing) {
+                Ok(save) => saves.extend(save),
+                // As if it had not changed yet, so it is tried again.
+                Err(_) => {
+                    let before = self.stamps.as_ref().and_then(|s| s.get(&name)).copied();
+                    match before {
+                        Some(at) => now.insert(name, at),
+                        None => now.remove(&name),
+                    };
+                }
             }
         }
-        // Only now: until everything was seen once, an unknown file is just one not reached yet.
-        mark.upto = mark.upto.max(self.newest);
-        self.settled = true;
-        self.bundle.clear();
-        Ok(found)
+        self.stamps = Some(now);
+        self.look_up();
+        if self.looked.is_none_or(|t| t.elapsed() >= self.patience) {
+            let title = typing.lock().unwrap().title().to_string();
+            self.set_aside(&title);
+            self.looked = Some(Instant::now());
+        }
+        Ok(saves)
     }
 
-    fn file(&mut self, dir: &Path, name: &str, mark: &mut Mark, out: &mut Vec<Save>) -> io::Result<i64> {
-        let mut copies = match self.bundle.remove(name) {
-            Some(b) => b,
-            None => {
-                self.listed += 1;
-                list(dir)?
-            }
-        };
-        copies.sort_by(|a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
-        let seen = mark.files.get(name).map(|s| s.last);
-        let (old, new): (Vec<_>, Vec<_>) = copies.into_iter().partition(|c| seen.is_some_and(|s| c.at <= s));
-        if new.is_empty() {
-            return Ok(seen.unwrap_or(0));
+    fn folder(&mut self, name: &str, typing: &Mutex<Typing>) -> io::Result<Option<Save>> {
+        let mut copies = copies(&self.root.join(name))?;
+        let Some(newest) = copies.pop() else { return Ok(None) };
+        if self.read.get(name) == Some(&newest) {
+            return Ok(None);
         }
-        let mut text = match (self.texts.remove(name), old.last()) {
-            (Some(t), _) => Some(t),
-            (None, Some(c)) => Some(Text::new(fingerprint(&c.read(dir)?), false)),
-            (None, None) => None,
-        };
-        let mut last = 0;
-        for copy in new {
-            let at = copy.at;
-            let lines = fingerprint(&copy.read(dir)?);
-            // A folder we never saw, full of old saves: the file was renamed, and those were counted.
-            let stale = seen.is_none() && at <= mark.upto - SLACK_MS;
-            let written = match &mut text {
-                Some(t) => t.update(&lines),
-                None => {
-                    let n = if lines.len() <= NEW_FILE && !stale { lines.len() } else { 0 };
-                    text = Some(Text::new(lines, n > 0));
-                    n
-                }
+        let lines = split(&fs::read(&newest.1)?);
+        let known = self.texts.contains_key(name);
+        if !known {
+            // Compare with the copy before. A new folder with many copies is a file that was renamed.
+            let new = self.stamps.as_ref().is_none_or(|s| !s.contains_key(name));
+            let text = match copies.pop() {
+                Some(_) if new => Text::new(lines.clone()),
+                Some(c) => Text::new(split(&fs::read(c.1)?)),
+                None => Text::default(),
             };
-            if written > 0 && !stale {
-                let lump = written > LUMP;
-                out.push(Save { at, lines: if lump { 0 } else { written as u32 }, pasted: if lump { written as u32 } else { 0 }, folder: dir.into() });
-            }
-            mark.files.entry(name.into()).or_default().last = at;
-            last = at;
-        }
-        self.texts.extend(text.map(|t| (name.to_string(), t)));
-        // Old saves are final. Watching them all would mean reading everything again and again.
-        if last > millis(Ok(SystemTime::now())) - WARM.as_millis() as i64 {
+            self.texts.insert(name.into(), text);
             self.warm.insert(name.into(), Instant::now());
         }
-        Ok(last)
+        if !self.files.contains_key(name) {
+            self.files.extend(real_file(&self.root.join(name), &self.disk).map(|f| (name.into(), f)));
+        }
+        self.read.insert(name.into(), newest.clone());
+        let text = self.texts.get_mut(name).unwrap();
+        if text.is(&lines) {
+            return Ok(None);
+        }
+        self.warm.insert(name.into(), Instant::now());
+        // New files have no name for the first minutes, but their copies do have the right ending.
+        let label = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
+        let file = self.files.get(name).and_then(|f| label(f));
+        let ending = newest.1.extension().map_or(String::new(), |e| format!(".{}", e.to_string_lossy()));
+        let first = !known && copies.is_empty() && text.is(&[]);
+        let (mut all, mut typed) = (0, 0);
+        text.update(&lines, |letters| {
+            all = letters.len();
+            typed = typing.lock().unwrap().claim(file.as_ref().unwrap_or(&ending), letters, first);
+            typed * 2 > all
+        });
+        // Whatever else is in a first save may be older than today.
+        let pasted = if first { 0 } else { all - typed };
+        Ok((all > 0).then(|| Save { file: file.unwrap_or("a new file".into()), lines: typed as u32, pasted: pasted as u32 }))
+    }
+
+    fn look_up(&mut self) {
+        let began = Instant::now();
+        while began.elapsed() < LOOKUP {
+            let Some((_, name)) = self.unknown.pop() else { return };
+            self.files.extend(real_file(&self.root.join(&name), &self.disk).map(|f| (name, f)));
+        }
+    }
+
+    /// If the file that is open in VS Code changes without VS Code saving it, another program did that.
+    /// Take it as it is now, so that your next save only shows what you add.
+    fn set_aside(&mut self, title: &str) {
+        let mut odd = HashMap::new();
+        let open = |f: &Path| {
+            let mut parts = f.iter().rev().map(|p| p.to_string_lossy());
+            parts.next().is_some_and(|name| shows(title, &name)) && parts.any(|dir| shows(title, &dir))
+        };
+        for (name, file) in self.files.iter().filter(|(_, f)| open(f)) {
+            let small = fs::metadata(file).is_ok_and(|m| m.len() <= MAX_BYTES);
+            let Some(now) = fs::read(file).ok().filter(|_| small).map(|t| split(&t)) else { continue };
+            if !self.texts.contains_key(name) {
+                let Some(copy) = copies(&self.root.join(name)).ok().and_then(|mut c| c.pop()) else { continue };
+                let Ok(saved) = fs::read(copy.1) else { continue };
+                self.texts.insert(name.clone(), Text::new(split(&saved)));
+            }
+            let text = self.texts.get_mut(name).unwrap();
+            if text.is(&now) {
+                continue;
+            }
+            // VS Code may be saving it right now. If so, its copy is here by the next look.
+            if self.odd.get(name) == Some(&now) {
+                text.update(&now, |_| false);
+            } else {
+                odd.insert(name.clone(), now);
+            }
+        }
+        self.odd = odd;
     }
 }
 
-impl Saved {
-    fn read(&self, dir: &Path) -> io::Result<Vec<u8>> {
-        self.text.clone().map_or_else(|| fs::read(dir.join(&self.id)), Ok)
-    }
-}
-
-fn list(dir: &Path) -> io::Result<Vec<Saved>> {
+/// The saved copies of one file that are code, oldest first.
+fn copies(dir: &Path) -> io::Result<Vec<(SystemTime, PathBuf)>> {
     let mut out = Vec::new();
     for e in fs::read_dir(dir)? {
         let e = e?;
-        let id = e.file_name().to_string_lossy().into_owned();
         let meta = e.metadata()?;
-        if is_code(&id) && meta.len() <= MAX_BYTES {
-            out.push(Saved { at: millis(meta.modified()), id, text: None });
+        if is_code(&e.file_name().to_string_lossy()) && meta.len() <= MAX_BYTES {
+            out.push((meta.modified()?, e.path()));
         }
     }
+    out.sort();
     Ok(out)
 }
 
-/// Reads a tar file in the POSIX format, which has file times finer than a second.
-fn untar(tar: &[u8]) -> HashMap<String, Vec<Saved>> {
-    let mut out: HashMap<String, Vec<Saved>> = HashMap::new();
-    let (mut i, mut at) = (0, None);
-    while let Some(head) = tar.get(i..i + 512).filter(|h| h[0] != 0) {
-        let text = |r: std::ops::Range<usize>| String::from_utf8_lossy(&head[r]).trim_end_matches(['\0', ' ']).to_string();
-        let octal = |r| i64::from_str_radix(text(r).trim(), 8).unwrap_or(0);
-        let size = octal(124..136) as usize;
-        let Some(body) = tar.get(i + 512..i + 512 + size) else { break }; // cut short
-        match head[156] {
-            b'x' => {
-                // "30 mtime=1766448300.123456789\n"
-                at = String::from_utf8_lossy(body).lines().find_map(|l| {
-                    let (s, ns) = l.split_once(" mtime=")?.1.split_once('.').unwrap_or((l.split_once(" mtime=")?.1, "0"));
-                    Some(s.parse::<i64>().ok()? * 1000 + format!("{ns:0<3}").get(..3)?.parse::<i64>().ok()?)
-                });
-            }
-            kind => {
-                let path = text(0..100);
-                let when = at.take().unwrap_or(octal(136..148) * 1000);
-                if let (b'0', Some((dir, id))) = (kind, path.trim_start_matches("./").split_once('/')) {
-                    let copies = out.entry(dir.into()).or_default();
-                    if is_code(id) && size as u64 <= MAX_BYTES {
-                        copies.push(Saved { at: when, id: id.into(), text: Some(body.to_vec()) });
-                    }
-                }
-            }
-        }
-        i += 512 + size.div_ceil(512) * 512;
-    }
-    out
-}
-
-fn millis(t: io::Result<SystemTime>) -> i64 {
-    t.ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64)
-}
-
-/// The name of the file a history folder belongs to. New files have none for the first minutes.
-pub fn file_name(folder: &Path) -> Option<String> {
+/// "vscode-remote://wsl%2Bubuntu/home/me/a.cpp" and "file:///c%3A/me/a.cpp" as paths that open from here.
+fn real_file(folder: &Path, disk: &str) -> Option<PathBuf> {
     let index: serde_json::Value = serde_json::from_slice(&fs::read(folder.join("entries.json")).ok()?).ok()?;
-    let name = index["resource"].as_str()?.rsplit('/').next()?.as_bytes();
+    let (_, rest) = index["resource"].as_str()?.split_once("://")?;
+    let path = rest[rest.find('/')?..].as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
-    while i < name.len() {
-        let hex = name.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
-        match (name[i], hex) {
+    while i < path.len() {
+        let hex = path.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
+        match (path[i], hex) {
             (b'%', Some(b)) => (out.push(b), i += 3).1,
             (b, _) => (out.push(b), i += 1).1,
         }
     }
-    String::from_utf8(out).ok()
+    let mut path = String::from_utf8(out).ok()?;
+    if path.as_bytes().get(2) == Some(&b':') {
+        path.remove(0);
+    }
+    path.insert_str(0, disk);
+    Some(PathBuf::from(if cfg!(windows) { path.replace('/', "\\") } else { path }))
 }
 
 #[cfg(test)]
@@ -248,174 +223,211 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    const LONG: Duration = Duration::from_secs(60);
-    struct Fake(PathBuf);
+    /// A VS Code with a project called "lesson", and someone at the keyboard.
+    struct Fake {
+        dir: PathBuf,
+        shelf: Shelf,
+        typing: Mutex<Typing>,
+        clock: u64,
+    }
     impl Fake {
         fn new() -> Self {
             static N: AtomicU32 = AtomicU32::new(0);
-            let d = std::env::temp_dir().join(format!("mini-teacher-history-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-            fs::create_dir_all(&d).unwrap();
-            Fake(d)
+            let dir = std::env::temp_dir().join(format!("mini-teacher-history-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+            fs::create_dir_all(dir.join("History")).unwrap();
+            fs::create_dir_all(dir.join("disk/lesson")).unwrap();
+            let shelf = Shelf { patience: Duration::ZERO, ..Shelf::new(dir.join("History"), dir.join("disk").to_string_lossy()) };
+            Fake { dir, shelf, typing: Mutex::default(), clock: 1000 }
         }
-        /// A copy saved at a given second.
-        fn save(&self, file: &str, id: &str, second: u64, text: &str) {
-            let p = self.0.join(file).join(id);
-            fs::create_dir_all(p.parent().unwrap()).unwrap();
-            fs::write(&p, text).unwrap();
-            fs::File::options().write(true).open(p).unwrap().set_modified(UNIX_EPOCH + Duration::from_secs(second)).unwrap();
+        /// VS Code puts a copy in a folder. Its time only has to be later than the others'.
+        fn copy(&mut self, folder: &str, id: &str, text: &str) {
+            let p = self.dir.join("History").join(folder);
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join(id), text).unwrap();
+            self.clock += 60;
+            let at = SystemTime::UNIX_EPOCH + Duration::from_secs(self.clock);
+            // Windows sets a folder's time itself
+            for x in [p.join(id), p].into_iter().take(if cfg!(windows) { 1 } else { 2 }) {
+                fs::File::options().read(true).write(x.is_file()).open(&x).unwrap().set_modified(at).unwrap();
+            }
         }
-        fn shelf(&self) -> Shelf {
-            Shelf::new(self.0.clone())
+        /// lesson/main.cpp is saved in VS Code.
+        fn save(&mut self, id: &str, text: &str) {
+            self.disk(text);
+            self.copy("m", id, text);
+            fs::write(self.dir.join("History/m/entries.json"), r#"{"resource":"vscode-remote://wsl%2Bubuntu/lesson/main.cpp"}"#).unwrap();
+        }
+        /// Another program writes lesson/main.cpp.
+        fn disk(&self, text: &str) {
+            fs::write(self.dir.join("disk/lesson/main.cpp"), text).unwrap();
+        }
+        fn press(&self, keys: usize) {
+            let mut t = self.typing.lock().unwrap();
+            t.look("● main.cpp - lesson [WSL: Ubuntu] - Visual Studio Code");
+            (0..keys).for_each(|_| t.press());
+        }
+        fn scan(&mut self) -> (u32, u32) {
+            self.shelf.scan(&self.typing).unwrap().iter().fold((0, 0), |t, s| (t.0 + s.lines, t.1 + s.pasted))
         }
     }
     impl Drop for Fake {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            let _ = fs::remove_dir_all(&self.dir);
         }
-    }
-    fn total(s: Vec<Save>) -> (u32, u32) {
-        s.iter().fold((0, 0), |t, x| (t.0 + x.lines, t.1 + x.pasted))
     }
     fn numbered(n: usize) -> String {
         (0..n).map(|i| format!("line {i};\n")).collect()
     }
 
     #[test]
-    fn past_saves_count_at_their_own_time() {
-        let f = Fake::new();
-        f.save("a", "1.cpp", 1000, &numbered(50)); // was there before VS Code first saved it
-        f.save("a", "2.cpp", 90_000, &(numbered(50) + "new\n"));
-        f.save("a", "3.cpp", 180_000, &(numbered(50) + "new\nnewer\nnewest\n"));
-        f.save("b", "1.md", 1000, "not code\n");
-        let saves = f.shelf().scan(&mut Mark::default(), LONG).unwrap().saves;
-        assert_eq!(saves.iter().map(|s| (s.at, s.lines)).collect::<Vec<_>>(), [(90_000_000, 1), (180_000_000, 2)]);
+    fn it_starts_from_zero() {
+        let mut f = Fake::new();
+        f.save("1.cpp", &numbered(50));
+        f.save("2.cpp", &(numbered(50) + "new\n"));
+        f.press(5000);
+        assert_eq!((f.scan(), f.scan()), ((0, 0), (0, 0)));
     }
 
     #[test]
-    fn live_typing_counts_once_even_when_the_same_copy_is_rewritten() {
-        let f = Fake::new();
-        let (mut shelf, mut mark) = (f.shelf(), Mark::default());
-        assert_eq!(total(shelf.scan(&mut mark, LONG).unwrap().saves), (0, 0));
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-        f.save("a", "1.py", now - 5, "print(1)\n");
-        assert_eq!(total(shelf.scan(&mut mark, LONG).unwrap().saves), (1, 0));
-        f.save("a", "1.py", now - 1, "print(1)\nprint(2)\n");
-        assert_eq!(total(shelf.scan(&mut mark, LONG).unwrap().saves), (1, 0));
-        assert_eq!(total(shelf.scan(&mut mark, LONG).unwrap().saves), (0, 0));
+    fn typed_lines_count_once_even_when_the_same_copy_is_rewritten() {
+        let mut f = Fake::new();
+        f.save("1.cpp", &numbered(50));
+        f.scan();
+        f.press(12);
+        f.save("2.cpp", &(numbered(50) + "int a = 1;\n"));
+        assert_eq!((f.scan(), f.scan()), ((1, 0), (0, 0)));
+        f.press(12);
+        f.save("2.cpp", &(numbered(50) + "int a = 1;\nint b = 2;\n"));
+        assert_eq!((f.scan(), f.scan()), ((1, 0), (0, 0)));
     }
 
     #[test]
-    fn old_saves_are_not_watched() {
-        let f = Fake::new();
-        let mut shelf = f.shelf();
-        f.save("a", "1.py", 5000, "print(1)\n");
-        shelf.scan(&mut Mark::default(), LONG).unwrap();
-        assert!(shelf.warm.is_empty());
+    fn pasted_lines_are_kept_apart() {
+        let mut f = Fake::new();
+        f.save("1.cpp", "x\n");
+        f.scan();
+        f.press(1);
+        f.save("2.cpp", &numbered(8));
+        assert_eq!(f.scan(), (0, 8));
     }
 
     #[test]
-    fn a_restart_picks_up_where_it_stopped() {
-        let f = Fake::new();
-        let mut mark = Mark::default();
-        f.save("a", "1.c", 5000, "one\n");
-        assert_eq!(total(f.shelf().scan(&mut mark, LONG).unwrap().saves), (1, 0));
-        f.save("a", "2.c", 6000, "one\ntwo\n"); // saved while the cat was off
-        assert_eq!(total(f.shelf().scan(&mut mark, LONG).unwrap().saves), (1, 0));
-        assert_eq!(total(f.shelf().scan(&mut mark, LONG).unwrap().saves), (0, 0));
+    fn what_an_ai_writes_into_the_open_file_is_not_mine() {
+        let mut f = Fake::new();
+        f.save("1.cpp", "one\n");
+        f.scan();
+        f.press(60); // a question to the AI, in VS Code's own terminal
+        f.disk("one\nAI wrote this\nand this\n");
+        assert_eq!((f.scan(), f.scan()), ((0, 0), (0, 0)));
+        f.press(9);
+        f.save("2.cpp", "one\nAI wrote this\nand this\nmy line!\n");
+        assert_eq!(f.scan(), (1, 0));
+    }
+
+    #[test]
+    fn what_an_ai_wrote_while_the_file_was_closed_is_not_mine() {
+        let mut f = Fake::new();
+        f.save("1.cpp", "one\n");
+        f.disk("one\nAI wrote this\n");
+        f.scan();
+        f.press(0); // opened
+        assert_eq!((f.scan(), f.scan()), ((0, 0), (0, 0)));
+        f.press(9);
+        f.save("2.cpp", "one\nAI wrote this\nmy line!\n");
+        assert_eq!(f.scan(), (1, 0));
+    }
+
+    #[test]
+    fn a_save_that_is_only_half_noticed_is_still_mine() {
+        let mut f = Fake::new();
+        f.save("1.cpp", "one\n");
+        f.scan();
+        f.press(8);
+        f.disk("one\nmy line\n"); // on disk already, the copy comes a moment later
+        assert_eq!(f.scan(), (0, 0));
+        f.save("2.cpp", "one\nmy line\n");
+        assert_eq!(f.scan(), (1, 0));
+    }
+
+    #[test]
+    fn a_save_whose_copy_takes_a_while_is_still_mine() {
+        let mut f = Fake::new();
+        f.shelf.patience = Duration::from_secs(60);
+        f.save("1.cpp", "one\n");
+        f.scan();
+        f.press(8);
+        f.disk("one\nmy line\n");
+        // many quick looks before the copy comes
+        assert!((0..20).all(|_| f.scan() == (0, 0)));
+        f.save("2.cpp", "one\nmy line\n");
+        assert_eq!(f.scan(), (1, 0));
+    }
+
+    #[test]
+    fn a_new_file_counts_what_was_typed() {
+        let mut f = Fake::new();
+        f.scan();
+        f.press(14);
+        f.copy("new", "1.py", "a = 1\nprint(a)\n"); // no name yet
+        assert_eq!(f.scan(), (2, 0));
+        f.press(10);
+        f.copy("old", "1.py", &numbered(300)); // somebody's old code, saved here for the first time
+        assert_eq!(f.scan(), (1, 0));
+        f.copy("notes", "1.md", "not code\n");
+        assert_eq!(f.scan(), (0, 0));
     }
 
     #[test]
     fn a_renamed_file_is_not_counted_again() {
-        let f = Fake::new();
-        let (mut shelf, mut mark) = (f.shelf(), Mark::default());
-        f.save("a", "1.c", 5000, "one\n");
-        f.save("a", "2.c", 9000, "one\ntwo\n");
-        assert_eq!(total(shelf.scan(&mut mark, LONG).unwrap().saves), (2, 0));
-        fs::rename(f.0.join("a"), f.0.join("b")).unwrap();
-        f.save("b", "3.c", 9500, "one\ntwo\nthree\n");
-        // the copy from second 9000 is too close to tell, so it may count: at most a minute or two of work
-        assert!(total(shelf.scan(&mut mark, LONG).unwrap().saves).0 <= 2);
+        let mut f = Fake::new();
+        f.scan();
+        f.press(500);
+        f.copy("b", "1.c", "one\n");
+        f.copy("b", "2.c", "one\ntwo\n");
+        assert_eq!(f.scan(), (0, 0));
+        f.press(5);
+        f.copy("b", "3.c", "one\ntwo\nthree\n");
+        assert_eq!(f.scan(), (1, 0));
     }
 
     #[test]
-    fn a_big_lump_is_kept_apart() {
-        let f = Fake::new();
-        f.save("a", "1.c", 1000, "x\n");
-        f.save("a", "2.c", 2000, &numbered(500));
-        assert_eq!(total(f.shelf().scan(&mut Mark::default(), LONG).unwrap().saves), (1, 499));
+    #[cfg(unix)]
+    fn a_copy_that_cannot_be_read_yet_is_not_lost() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut f = Fake::new();
+        f.save("1.cpp", "one\n");
+        f.save("2.cpp", "one\ntwo\n");
+        f.scan();
+        f.press(9);
+        f.save("3.cpp", "one\ntwo\nmy line!\n");
+        let allow = |mode| fs::set_permissions(f.dir.join("History/m/3.cpp"), fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o000);
+        let blocked = f.shelf.scan(&f.typing).unwrap().len();
+        allow(0o644);
+        assert_eq!((blocked, f.scan()), (0, (1, 0)));
     }
 
     #[test]
-    fn stopping_halfway_loses_nothing_even_across_a_restart() {
-        let f = Fake::new();
-        for i in 0..20 {
-            f.save(&format!("f{i}"), "1.c", 1_000_000 * (i + 1), "one\ntwo\n");
-        }
-        let (mut mark, mut lines, mut rounds) = (Mark::default(), 0, 0);
-        loop {
-            let found = f.shelf().scan(&mut mark, Duration::from_micros(1)).unwrap(); // a new shelf each time
-            lines += total(found.saves).0;
-            rounds += 1;
-            if !found.more || rounds > 500 {
-                break;
-            }
-            // force some progress even on a slow machine
-            lines += total(f.shelf().scan(&mut mark, Duration::from_micros(400)).unwrap().saves).0;
-        }
-        assert_eq!(lines, 40, "after {rounds} rounds");
+    fn a_missing_shelf_is_an_error_and_starts_nothing() {
+        let mut f = Fake::new();
+        f.save("1.cpp", &numbered(9));
+        let there = f.shelf.root.clone();
+        f.shelf.root = "/nope/not/here".into();
+        assert!(f.shelf.scan(&f.typing).is_err());
+        f.shelf.root = there;
+        assert_eq!(f.scan(), (0, 0));
     }
 
     #[test]
-    fn a_bundle_gives_the_same_answer_as_reading_the_files() {
+    fn real_files_come_from_the_index() {
         let f = Fake::new();
-        f.save("-a1", "1.c", 5000, "one\n");
-        f.save("-a1", "2.c", 9000, "one\ntwo\n");
-        f.save("b", "1.py", 7000, &numbered(100));
-        f.save("b", "2.py", 8000, &(numbered(100) + "x\ny\n"));
-        f.save("b", "entries.json", 8000, "{}");
-        let ms = UNIX_EPOCH + Duration::from_millis(9_000_123);
-        fs::File::options().write(true).open(f.0.join("-a1/2.c")).unwrap().set_modified(ms).unwrap();
-        let tar = std::process::Command::new("tar").args(["--format=posix", "-cf", "-", "."]).current_dir(&f.0).output().unwrap().stdout;
-        let (mut plain, mut packed) = (f.shelf(), f.shelf());
-        packed.unpack(&tar);
-        assert_eq!(packed.bundle["-a1"].iter().map(|c| c.at).max(), Some(9_000_123));
-        let mut mark = Mark::default();
-        let all = |s: Vec<Save>| { let mut v: Vec<_> = s.iter().map(|s| (s.at, s.lines, s.pasted)).collect(); v.sort(); v };
-        let got = all(packed.scan(&mut mark, LONG).unwrap().saves);
-        assert_eq!(got, all(plain.scan(&mut Mark::default(), LONG).unwrap().saves));
-        assert_eq!(got, [(5_000_000, 1, 0), (8_000_000, 2, 0), (9_000_123, 1, 0)]);
-        // the files themselves hold nothing newer
-        assert_eq!(total(f.shelf().scan(&mut mark, LONG).unwrap().saves), (0, 0));
-        assert!(untar(&tar[..700]).len() <= 1 && untar(b"").is_empty());
-    }
-
-    #[test]
-    fn a_bundle_read_in_steps_never_goes_back_to_the_files() {
-        let f = Fake::new();
-        for i in 0..40 {
-            f.save(&format!("f{i}"), "1.c", 1_000_000 + i, "one\ntwo\n");
-        }
-        let tar = std::process::Command::new("tar").args(["--format=posix", "-cf", "-", "."]).current_dir(&f.0).output().unwrap().stdout;
-        let (mut shelf, mut mark, mut lines, mut more) = (f.shelf(), Mark::default(), 0, true);
-        shelf.unpack(&tar);
-        while more {
-            let found = shelf.scan(&mut mark, Duration::from_micros(300)).unwrap();
-            more = found.more;
-            lines += total(found.saves).0;
-        }
-        assert_eq!((lines, shelf.listed), (80, 0));
-    }
-
-    #[test]
-    fn a_missing_shelf_is_an_error_not_zero_lines() {
-        assert!(Shelf::new("/nope/not/here".into()).scan(&mut Mark::default(), LONG).is_err());
-    }
-
-    #[test]
-    fn names_come_from_the_index() {
-        let f = Fake::new();
-        f.save("a", "entries.json", 1, r#"{"version":1,"resource":"vscode-remote://wsl%2Bubuntu/home/x/tem%C4%83%201.cpp","entries":[]}"#);
-        assert_eq!(file_name(&f.0.join("a")).as_deref(), Some("temă 1.cpp"));
-        assert_eq!(file_name(&f.0.join("b")), None);
+        let dir = f.dir.join("History");
+        let path = |resource: &str, disk: &str| {
+            fs::write(dir.join("entries.json"), format!(r#"{{"resource":"{resource}"}}"#)).unwrap();
+            real_file(&dir, disk).map(|p| p.to_string_lossy().replace('\\', "/"))
+        };
+        assert_eq!(path("vscode-remote://wsl%2Bubuntu/home/x/tem%C4%83%201.cpp", "/mnt").as_deref(), Some("/mnt/home/x/temă 1.cpp"));
+        assert_eq!(path("file:///c%3A/Users/x/a.cpp", "").as_deref(), Some("c:/Users/x/a.cpp"));
+        assert_eq!(real_file(&f.dir, ""), None);
     }
 }

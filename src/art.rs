@@ -85,9 +85,22 @@ impl Canvas {
             }
         }
     }
+    /// The columns and rows that have something in them.
+    fn used(&self) -> (std::ops::Range<i32>, std::ops::Range<i32>) {
+        let (mut left, mut right, mut top, mut bottom) = (self.w, 0, self.h, 0);
+        for (y, row) in self.px.chunks_exact(self.w as usize).enumerate() {
+            if let Some(first) = row.iter().position(|p| *p != CLEAR) {
+                let last = row.iter().rposition(|p| *p != CLEAR).unwrap_or(first);
+                (left, right) = (left.min(first as i32), right.max(last as i32 + 1));
+                (top, bottom) = (top.min(y as i32), y as i32 + 1);
+            }
+        }
+        (left..right, top..bottom)
+    }
     pub fn paste(&mut self, x: i32, y: i32, other: &Canvas) {
-        for j in 0..other.h {
-            for i in 0..other.w {
+        let (columns, rows) = other.used();
+        for j in rows {
+            for i in columns.clone() {
                 let c = other.get(i, j);
                 if c != CLEAR {
                     self.set(x + i, y + j, c);
@@ -98,8 +111,9 @@ impl Canvas {
     /// One white pixel around everything drawn, so black art survives a dark wallpaper.
     pub fn outline(&mut self) {
         let old = self.clone();
-        for y in 0..self.h {
-            for x in 0..self.w {
+        let (columns, rows) = old.used();
+        for y in rows.start - 1..rows.end + 1 {
+            for x in columns.start - 1..columns.end + 1 {
                 if old.get(x, y) == CLEAR
                     && [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|(dx, dy)| old.get(x + dx, y + dy) != CLEAR)
                 {

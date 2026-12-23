@@ -5,4 +5,5 @@ pub mod ink;
 pub mod lines;
 pub mod scene;
 pub mod store;
+pub mod typing;
 pub mod ui;

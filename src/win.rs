@@ -21,7 +21,10 @@ use windows::{
             Threading::{OpenProcess, QueryFullProcessImageNameW, CREATE_NO_WINDOW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION},
         },
         UI::{
-            Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
+            Input::{
+                KeyboardAndMouse::{GetAsyncKeyState, GetLastInputInfo, LASTINPUTINFO, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN},
+                *,
+            },
             Shell::ShellExecuteW,
             WindowsAndMessaging::*,
         },
@@ -97,14 +100,45 @@ pub fn wsl_running() -> Vec<String> {
 /// Its home folder, as Windows sees it.
 pub fn wsl_home(distro: &str) -> Option<PathBuf> {
     let home = wsl(&["-d", distro, "-e", "sh", "-c", "echo $HOME"]);
-    home.starts_with('/').then(|| PathBuf::from(format!(r"\\wsl.localhost\{distro}{}", home.replace('/', r"\"))))
+    home.starts_with('/').then(|| PathBuf::from(wsl_disk(distro) + &home.replace('/', r"\")))
 }
 
-/// Everything VS Code saved in there, as one tar file. Far quicker than opening each through Windows.
-pub fn wsl_history(distro: &str) -> Vec<u8> {
-    let script = "cd ~/.vscode-server/data/User/History && exec tar --format=posix -cf - .";
-    let run = Command::new("wsl.exe").args(["-d", distro, "-e", "sh", "-c", script]).creation_flags(CREATE_NO_WINDOW.0).stdin(Stdio::null()).stderr(Stdio::null()).output();
-    run.map(|o| o.stdout).unwrap_or_default()
+pub fn wsl_disk(distro: &str) -> String {
+    format!(r"\\wsl.localhost\{distro}")
+}
+
+/// Get WM_INPUT for every key press, whatever window is in front.
+pub fn hear_keys(hwnd: HWND) {
+    let keyboard = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 6, dwFlags: RIDEV_INPUTSINK, hwndTarget: hwnd };
+    let _ = unsafe { RegisterRawInputDevices(&[keyboard], size_of::<RAWINPUTDEVICE>() as u32) };
+}
+
+/// The key in a WM_INPUT message, and whether it went down.
+pub fn key(l: LPARAM) -> Option<(u16, bool)> {
+    let (mut raw, mut size) = (RAWINPUT::default(), size_of::<RAWINPUT>() as u32);
+    unsafe {
+        let got = GetRawInputData(HRAWINPUT(l.0 as *mut c_void), RID_INPUT, Some(&mut raw as *mut _ as *mut c_void), &mut size, size_of::<RAWINPUTHEADER>() as u32);
+        if got == u32::MAX || raw.header.dwType != RIM_TYPEKEYBOARD.0 {
+            return None;
+        }
+        let k = raw.data.keyboard;
+        Some((k.VKey, matches!(k.Message, WM_KEYDOWN | WM_SYSKEYDOWN)))
+    }
+}
+
+/// Whether pressing this key now writes something, unlike an arrow or Ctrl+V.
+pub fn writes(key: u16) -> bool {
+    let held = |k: VIRTUAL_KEY| unsafe { GetAsyncKeyState(k.0 as i32) < 0 };
+    let plain = matches!(key, 0x09 | 0x0D | 0x20 | 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x6F | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2 | 0xE7);
+    // AltGr looks like Ctrl and Alt together
+    plain && held(VK_CONTROL) == held(VK_MENU) && !held(VK_LWIN) && !held(VK_RWIN)
+}
+
+/// What the window in front has in its title bar.
+pub fn title() -> String {
+    let mut buf = [0u16; 512];
+    let len = unsafe { GetWindowTextW(GetForegroundWindow(), &mut buf) };
+    String::from_utf16_lossy(&buf[..len as usize])
 }
 
 /// The part of the nearest screen that the taskbar leaves free.
@@ -185,4 +219,15 @@ pub fn install() -> std::io::Result<PathBuf> {
         std::fs::copy(me, &home)?;
     }
     Ok(home)
+}
+
+/// Go on as the copy in the fixed home, which this also updates. The file that was opened may be on a
+/// disk that goes away, like WSL's. False if this is that copy already, or if it did not work.
+pub fn move_in() -> bool {
+    const MOVED: &str = "--moved";
+    if std::env::args().any(|a| a == MOVED) {
+        return false;
+    }
+    let (Ok(me), Ok(home)) = (std::env::current_exe(), install()) else { return false };
+    me != home && Command::new(home).arg(MOVED).spawn().is_ok()
 }
