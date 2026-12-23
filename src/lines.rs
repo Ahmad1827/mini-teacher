@@ -1,7 +1,6 @@
-//! Compares two versions of a file and says how many lines were written in between.
+//! Compares two versions of a file and says which lines were written in between.
 //!
 //! A line counts once. Changing it again, re-indenting it, moving it, or undoing its deletion is free.
-use crate::ink::hash;
 use similar::{capture_diff_slices, Algorithm, DiffTag};
 use std::{
     collections::{HashMap, HashSet},
@@ -19,32 +18,38 @@ pub fn is_code(file: &str) -> bool {
     file.rsplit_once('.').is_some_and(|(_, ext)| CODE.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
-/// One number per non-blank line, ignoring indentation.
-pub fn fingerprint(text: &[u8]) -> Vec<u64> {
-    String::from_utf8_lossy(text).lines().map(str::trim).filter(|l| !l.is_empty()).map(|l| hash(l.as_bytes())).collect()
+/// The lines that are not blank, without indentation.
+pub fn split(text: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(text).lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect()
 }
 
 #[derive(Default)]
 pub struct Text {
     /// Each line, and whether it has been counted already.
-    lines: Vec<(u64, bool)>,
+    lines: Vec<(String, bool)>,
     /// Lines that were deleted, in case an undo brings them back.
-    deleted: HashMap<u64, Vec<bool>>,
+    deleted: HashMap<String, Vec<bool>>,
 }
 
 impl Text {
-    pub fn new(lines: Vec<u64>, counted: bool) -> Self {
-        Text { lines: lines.into_iter().map(|h| (h, counted)).collect(), deleted: HashMap::new() }
+    pub fn new(lines: Vec<String>) -> Self {
+        Text { lines: lines.into_iter().map(|l| (l, false)).collect(), deleted: HashMap::new() }
     }
 
-    /// Move on to the next version. Returns how many lines were written to get there.
-    pub fn update(&mut self, new: &[u64]) -> usize {
+    pub fn is(&self, lines: &[String]) -> bool {
+        self.lines.iter().map(|l| &l.0).eq(lines)
+    }
+
+    /// Move on to the next version. `count` gets the number of letters that each new line took,
+    /// and says whether these lines count from now on.
+    pub fn update(&mut self, new: &[String], count: impl FnOnce(&[usize]) -> bool) {
         let old = std::mem::take(&mut self.lines);
-        let before: Vec<u64> = old.iter().map(|l| l.0).collect();
-        let hunks = compare(&before, new);
+        let before: Vec<&str> = old.iter().map(|l| l.0.as_str()).collect();
+        let after: Vec<&str> = new.iter().map(String::as_str).collect();
+        let hunks = compare(&before, &after);
 
         // Lines that vanish here and appear there were moved.
-        let mut loose: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut loose: HashMap<&str, Vec<usize>> = HashMap::new();
         for (tag, from, _) in &hunks {
             if *tag != DiffTag::Equal {
                 from.clone().for_each(|i| loose.entry(before[i]).or_default().push(i));
@@ -57,36 +62,53 @@ impl Text {
                 self.lines.extend_from_slice(&old[from.clone()]);
                 continue;
             }
-            let mut n = 0usize;
-            for h in &new[to.clone()] {
-                if let Some(i) = loose.get_mut(h).and_then(Vec::pop) {
+            let mut written = Vec::new();
+            for line in &after[to.clone()] {
+                let counted = if let Some(i) = loose.get_mut(line).and_then(Vec::pop) {
                     moved.insert(i);
-                    self.lines.push(old[i]);
-                } else if let Some(counted) = self.deleted.get_mut(h).and_then(Vec::pop) {
-                    self.lines.push((*h, counted));
+                    old[i].1
+                } else if let Some(counted) = self.deleted.get_mut(*line).and_then(Vec::pop) {
+                    counted
                 } else {
-                    n += 1;
-                    self.lines.push((*h, true));
-                }
+                    written.push(self.lines.len());
+                    true
+                };
+                self.lines.push((line.to_string(), counted));
             }
-            fresh.push((from.clone(), n));
+            fresh.push((from.clone(), written));
         }
-        // Rewriting a line that was counted replaces it.
-        let mut written = 0;
-        for (from, n) in fresh {
+        let (mut maybe, mut letters) = (Vec::new(), Vec::new());
+        for (from, written) in fresh {
             let gone: Vec<usize> = from.filter(|i| !moved.contains(i)).collect();
-            written += n.saturating_sub(gone.iter().filter(|i| old[**i].1).count());
+            // Rewriting a line that was counted replaces it.
+            let free = gone.iter().filter(|i| old[**i].1).count();
+            let close = gone.len() * written.len() < 10_000;
+            for i in written.into_iter().skip(free) {
+                let line = &self.lines[i].0;
+                let from = gone.iter().filter(|_| close).map(|g| changed(before[*g], line)).min();
+                letters.push(from.unwrap_or(usize::MAX).min(line.chars().count()).max(1));
+                maybe.push(i);
+            }
             for i in gone {
-                self.deleted.entry(old[i].0).or_default().push(old[i].1);
+                self.deleted.entry(old[i].0.clone()).or_default().push(old[i].1);
             }
         }
-        written
+        let counted = count(&letters);
+        maybe.into_iter().for_each(|i| self.lines[i].1 = counted);
     }
+}
+
+/// Letters to type to turn one line into the other.
+fn changed(old: &str, new: &str) -> usize {
+    let (old, new): (Vec<char>, Vec<char>) = (old.chars().collect(), new.chars().collect());
+    let head = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let tail = old[head..].iter().rev().zip(new[head..].iter().rev()).take_while(|(a, b)| a == b).count();
+    new.len() - head - tail
 }
 
 type Hunk = (DiffTag, Range<usize>, Range<usize>);
 
-fn compare(old: &[u64], new: &[u64]) -> Vec<Hunk> {
+fn compare(old: &[&str], new: &[&str]) -> Vec<Hunk> {
     let head = old.iter().zip(new).take_while(|(a, b)| a == b).count();
     let tail = old[head..].iter().rev().zip(new[head..].iter().rev()).take_while(|(a, b)| a == b).count();
     let (o, n) = (head..old.len() - tail, head..new.len() - tail);
@@ -105,8 +127,8 @@ fn compare(old: &[u64], new: &[u64]) -> Vec<Hunk> {
 }
 
 /// How many lines are in one but not the other.
-fn strangers(a: &[u64], b: &[u64]) -> usize {
-    let mut bag: HashMap<u64, i64> = HashMap::new();
+fn strangers(a: &[&str], b: &[&str]) -> usize {
+    let mut bag: HashMap<&str, i64> = HashMap::new();
     a.iter().for_each(|h| *bag.entry(*h).or_default() += 1);
     b.iter().for_each(|h| *bag.entry(*h).or_default() -= 1);
     bag.values().map(|n| n.unsigned_abs() as usize).sum()
@@ -118,8 +140,15 @@ mod tests {
 
     /// Starts from a file that was already there, then saves each version in turn.
     fn written(versions: &[&str]) -> usize {
-        let mut t = Text::new(fingerprint(versions[0].as_bytes()), false);
-        versions[1..].iter().map(|v| t.update(&fingerprint(v.as_bytes()))).sum()
+        letters(versions).iter().map(Vec::len).sum()
+    }
+    fn letters(versions: &[&str]) -> Vec<Vec<usize>> {
+        let mut t = Text::new(split(versions[0].as_bytes()));
+        let mut out = Vec::new();
+        for v in &versions[1..] {
+            t.update(&split(v.as_bytes()), |l| (out.push(l.to_vec()), true).1);
+        }
+        out
     }
 
     #[test]
@@ -150,6 +179,18 @@ mod tests {
         let n = written(&[&file(0, 20_000), &(file(20_000, 40_000) + &file(5_000, 10_000))]);
         assert_eq!(n, 20_000);
         assert!(t.elapsed().as_secs() < 2, "{:?}", t.elapsed());
+    }
+    #[test]
+    fn a_small_change_takes_few_letters() {
+        assert_eq!(letters(&["int a = 1;\nint b;\n", "int a = 10;\nint b;\nreturn a;\n"]), [[1, 9]]);
+    }
+    #[test]
+    fn lines_that_were_not_mine_count_when_i_change_them() {
+        let mut t = Text::default();
+        t.update(&split(b"one\ntwo\n"), |_| false);
+        t.update(&split(b"one\ntwo!\n"), |l| { assert_eq!(l, [1]); true });
+        t.update(&split(b"one\ntwo!!\n"), |l| { assert!(l.is_empty()); true });
+        assert!(t.is(&split(b" one\n\n two!!")));
     }
     #[test]
     fn only_code_files() {

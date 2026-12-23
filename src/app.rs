@@ -6,14 +6,18 @@ use crate::{
 use chrono::{Datelike, Local, Timelike};
 use mini_teacher::{
     art::Canvas,
-    scene::{Focus, Scene, World},
+    scene::{self, Focus, Scene, World},
     store::{self, Day, Days, Settings},
+    typing::Typing,
     ui::{group, plural, Act, Facts, Page, Ui},
 };
 use std::{
     cell::RefCell,
     path::PathBuf,
-    sync::mpsc::{channel, Receiver, Sender},
+    sync::{
+        mpsc::{channel, Receiver, Sender},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 use windows::{
@@ -50,6 +54,9 @@ struct App {
     drag: Option<((i32, i32), bool)>,
     tx: Sender<Cmd>,
     rx: Receiver<News>,
+    typing: Arc<Mutex<Typing>>,
+    /// The key that is down, because holding one repeats it.
+    held: u16,
     busy: Option<String>,
     file: Option<(String, u32, Instant)>,
     /// Something was just counted, so there is work going on, whatever window is in front.
@@ -72,12 +79,21 @@ pub fn run() {
     let Some(dir) = dir else { return };
     unsafe {
         if trial.is_none() {
-            let _ = CreateMutexW(None, false, w!("MiniTeacherCat"));
+            let lock = CreateMutexW(None, false, w!("MiniTeacherCat"));
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 return;
             }
-            if win::autostart() {
-                let _ = win::install(); // keep the copy that starts with Windows up to date
+            // It starts with Windows from the first time on, until that is switched off in the menu.
+            let first = !dir.join("settings.json").exists();
+            if first {
+                let _ = win::set_autostart(true);
+            }
+            if first || win::autostart() {
+                let _ = lock.map(|l| CloseHandle(l));
+                if win::move_in() {
+                    return;
+                }
+                let _ = CreateMutexW(None, false, w!("MiniTeacherCat"));
             }
         }
         let _ = std::fs::create_dir_all(&dir);
@@ -94,7 +110,9 @@ pub fn run() {
         let style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         let Ok(window) = CreateWindowExW(style, w!("MiniTeacher"), w!("Mini Teacher"), WS_POPUP, 0, 0, 1, 1, None, None, Some(module), None) else { return };
         win::see_through(window);
-        let (tx, rx) = worker::spawn(dir.clone());
+        win::hear_keys(window);
+        let typing = Arc::new(Mutex::new(Typing::default()));
+        let (tx, rx) = worker::spawn(dir.clone(), typing.clone());
         let set: Settings = store::load(&dir.join("settings.json"));
         let page = if set.small { Page::Small } else { Page::Room };
         let mut app = App {
@@ -102,12 +120,12 @@ pub fn run() {
             world: World { focus: Focus::Nothing, idle: 0.0, hour: 12, winter: false, paused: false, small: page == Page::Small },
             ui: Ui { page, weekly: false, hot: None, column: None },
             facts: Facts { today: Day::default(), total: Day::default(), status: String::new(), buckets: Vec::new(), since: String::new(), menu: Vec::new() },
-            shown: None, pos: (0, 0), drag: None, tx, rx, busy: None, file: None, working: None, greeted: false, ticks: 0,
+            shown: None, pos: (0, 0), drag: None, tx, rx, typing, held: 0, busy: None, file: None, working: None, greeted: false, ticks: 0,
         };
         app.start();
         APP.with(|a| *a.borrow_mut() = Some(app));
         let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
-        SetTimer(Some(window), 1, 100, None);
+        SetTimer(Some(window), 1, 1000 / scene::TICKS, None);
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&m);
@@ -128,6 +146,10 @@ unsafe extern "system" fn events(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
                     win::paint(dc, canvas, *scale, (COLOURS[*colours].1, COLOURS[*colours].2));
                 }
                 let _ = unsafe { EndPaint(hwnd, &p) };
+            }
+            WM_INPUT => {
+                a.key(l);
+                return None; // Windows wants to clean up after it
             }
             WM_ERASEBKGND => return Some(1),
             WM_MOUSEACTIVATE => return Some(MA_NOACTIVATE as isize),
@@ -165,6 +187,7 @@ impl App {
         self.pos = self.set.pos.unwrap_or((area.right - w - 16, area.bottom - h - 16));
         self.settle();
         self.apply();
+        self.save();
         self.sense();
         self.refresh();
         self.draw();
@@ -182,10 +205,15 @@ impl App {
         }
     }
 
+    /// On top of everything, also of others that want to be on top, and back if something hid it.
+    fn raise(&self) {
+        let order = if self.set.on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        let _ = unsafe { SetWindowPos(self.window, Some(order), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW) };
+    }
+
     fn apply(&self) {
+        self.raise();
         unsafe {
-            let order = if self.set.on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
-            let _ = SetWindowPos(self.window, Some(order), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             let _ = SetWindowDisplayAffinity(self.window, if self.set.private { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE });
         }
     }
@@ -198,6 +226,9 @@ impl App {
             f if worker::ONENOTE.contains(&f) => Focus::Maths,
             _ => Focus::Nothing,
         };
+        if self.world.focus == Focus::Code {
+            self.typing.lock().unwrap().look(&win::title());
+        }
         self.world.idle = win::idle().as_secs_f32();
         if let Some((focus, _)) = self.working.filter(|w| w.1.elapsed() < Duration::from_secs(15)) {
             (self.world.focus, self.world.idle) = (focus, 0.0);
@@ -207,14 +238,29 @@ impl App {
         self.world.winter = matches!(now.month(), 12 | 1 | 2);
     }
 
+    /// A key went down or up somewhere. Only a number is kept, and only for VS Code.
+    fn key(&mut self, l: LPARAM) {
+        let Some((key, down)) = win::key(l) else { return };
+        let again = down && self.held == key;
+        self.held = if down { key } else { 0 };
+        if down && !again && win::writes(key) && worker::VS_CODE.contains(&win::in_front().as_str()) {
+            let mut t = self.typing.lock().unwrap();
+            t.look(&win::title());
+            t.press();
+        }
+    }
+
     fn tick(&mut self) {
         self.ticks = self.ticks.wrapping_add(1);
-        let mut changed = self.ticks % 10 == 0;
+        let mut changed = self.ticks % scene::TICKS == 0;
+        if changed && self.set.on_top && self.drag.is_none() {
+            self.raise();
+        }
         while let Ok(n) = self.rx.try_recv() {
             self.hear(n);
             changed = true;
         }
-        if self.ticks % 3 == 0 {
+        if self.ticks % 6 == 0 {
             self.sense();
         }
         if changed {
@@ -232,7 +278,8 @@ impl App {
         self.busy = n.busy;
         if !self.greeted {
             self.greeted = true;
-            self.scene.say(if self.days.is_empty() { "Hi! I count your code and your maths." } else { "Hello, teacher!" }, if self.days.is_empty() { 12 } else { 4 });
+            let (text, seconds) = if self.days.is_empty() { ("Hi! We start from zero.", 10) } else { ("Hello, teacher!", 4) };
+            self.scene.say(text, seconds);
         }
         if n.lines + n.scribbles > 0 {
             self.working = Some((if n.lines > 0 { Focus::Code } else { Focus::Maths }, Instant::now()));
@@ -405,7 +452,7 @@ impl App {
                 let on = !self.world.paused;
                 self.world.paused = on;
                 let _ = self.tx.send(Cmd::Pause(on));
-                self.scene.say(if on { "Break time! Nothing counts now." } else { "Back to work!" }, 4);
+                self.scene.say(if on { "Break time! Nothing counts." } else { "Back to work!" }, 4);
             }
             Act::Weekly(on) => self.ui.weekly = on,
             Act::Colours => self.set.colours = (self.set.colours + 1) % COLOURS.len(),
@@ -426,7 +473,10 @@ impl App {
                 }
             }
             Act::Quit => {
-                let _ = unsafe { ShowWindow(self.window, SW_HIDE) };
+                unsafe {
+                    let _ = KillTimer(Some(self.window), 1); // or it would come back on top
+                    let _ = ShowWindow(self.window, SW_HIDE);
+                }
                 self.save_all();
                 let _ = unsafe { PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
                 return;

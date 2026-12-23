@@ -2,20 +2,24 @@
 use crate::{onenote::OneNote, win};
 use chrono::Local;
 use mini_teacher::{
-    history::{self, Shelf},
+    history::Shelf,
     ink::{self, Ink},
     store::{Data, Days},
+    typing::Typing,
 };
 use std::{
     path::PathBuf,
-    sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender},
+    sync::{
+        mpsc::{channel, Receiver, RecvTimeoutError, Sender},
+        Arc, Mutex, MutexGuard,
+    },
     thread,
     time::{Duration, Instant},
 };
 
 pub const VS_CODE: &[&str] = &["code.exe", "code - insiders.exe"];
 pub const ONENOTE: &[&str] = &["onenote.exe"];
-/// Older than this when found is catching up, not something that just happened.
+/// A stroke older than this is catching up, not something that just happened.
 const JUST_NOW: i64 = 5 * 60 * 1000;
 
 pub enum Cmd {
@@ -37,55 +41,85 @@ pub struct News {
     pub note: Option<String>,
 }
 
-pub fn spawn(dir: PathBuf) -> (Sender<Cmd>, Receiver<News>) {
+/// How often to look for new code while VS Code is open. One look takes a few milliseconds.
+const LOOK: Duration = Duration::from_millis(250);
+/// The pen has to rest this long. Reading a full page holds OneNote up for a moment.
+const REST: Duration = Duration::from_secs(1);
+
+pub fn spawn(dir: PathBuf, typing: Arc<Mutex<Typing>>) -> (Sender<Cmd>, Receiver<News>) {
     let (tx, commands) = channel();
     let (news, rx) = channel();
     thread::spawn(move || {
-        win::com_init();
-        let (data, ink) = Data::open(&dir);
-        Worker { dir, data, ink, news, shelves: Vec::new(), distros: Vec::new(), dirty: false, reading: false, pages: None, failures: 0 }.run(commands);
+        let (data, ink) = Data::open(&dir, Local::now().timestamp_millis());
+        let book = Arc::new(Mutex::new(Book { dir, data, ink, news, dirty: true, pages: None }));
+        // On their own, so that a slow OneNote never holds up the code.
+        let maths = Maths { book: book.clone(), failures: 0 };
+        thread::spawn(move || {
+            win::com_init();
+            maths.run();
+        });
+        Code { book, typing, shelves: Vec::new(), running: Vec::new() }.run(commands);
     });
     (tx, rx)
 }
 
-struct Worker {
+/// What was counted. Both threads write in it.
+struct Book {
     dir: PathBuf,
     data: Data,
     ink: Ink,
     news: Sender<News>,
-    shelves: Vec<(String, Shelf)>,
-    distros: Vec<String>,
     dirty: bool,
-    /// Still going through the save history.
-    reading: bool,
     /// Old OneNote pages still to read, if there are any.
     pages: Option<usize>,
-    failures: u32,
 }
 
-impl Worker {
+impl Book {
+    fn tell(&self, news: News) {
+        let busy = self.pages.map(|n| format!("skipping old maths: {n} left"));
+        let _ = self.news.send(News { days: self.data.days.clone(), paused: self.data.paused(), busy, ..news });
+    }
+    fn save(&mut self) -> std::io::Result<()> {
+        self.data.save(&self.dir, &mut self.ink)
+    }
+}
+
+struct Code {
+    book: Arc<Mutex<Book>>,
+    typing: Arc<Mutex<Typing>>,
+    /// VS Code's save histories, and the Linux system that each one is in.
+    shelves: Vec<(Option<String>, Shelf)>,
+    /// Linux systems that are awake. Reading from one that is not would wake it up.
+    running: Vec<String>,
+}
+
+impl Code {
+    fn book(&self) -> MutexGuard<'_, Book> {
+        self.book.lock().unwrap()
+    }
+
     fn run(mut self, commands: Receiver<Cmd>) {
-        self.tell(News::default());
+        self.book().tell(News::default());
         self.windows_shelves();
-        self.reading = self.data.shelves.is_empty(); // only the first time takes long enough to mention
-        self.tell(News::default());
         self.wsl_shelves();
+        self.look(); // counting starts here
 
         let now = Instant::now();
-        let (mut code_at, mut wsl_at, mut ink_at, mut save_at) = (now, now + Duration::from_secs(30), now, now);
-        let mut was_open = true; // look once at the start, for what was saved meanwhile
+        let (mut check_at, mut wsl_at, mut look_at, mut save_at) = (now, now, now, now);
+        let mut open = false;
         loop {
-            match commands.recv_timeout(Duration::from_millis(if self.reading { 10 } else { 300 })) {
+            match commands.recv_timeout(Duration::from_millis(50)) {
                 Ok(Cmd::Pause(on)) => {
-                    self.data.pause(on, Local::now().timestamp_millis());
-                    self.dirty = true;
-                    self.tell(News::default());
+                    let mut book = self.book();
+                    book.data.pause(on, Local::now().timestamp_millis());
+                    book.dirty = true;
+                    book.tell(News::default());
                 }
                 Ok(Cmd::Quit(done)) => {
-                    if was_open {
-                        self.code();
+                    if open {
+                        self.look();
                     }
-                    let _ = self.data.save(&self.dir, &mut self.ink);
+                    let _ = self.book().save();
                     let _ = done.send(());
                     return;
                 }
@@ -93,34 +127,29 @@ impl Worker {
                 Err(RecvTimeoutError::Timeout) => {}
             }
             let now = Instant::now();
-            if now >= code_at {
-                // One more look after VS Code closes, for the last save.
-                let open = win::is_running(VS_CODE);
+            if now >= check_at {
+                let was_open = std::mem::replace(&mut open, win::is_running(VS_CODE));
+                if was_open && !open {
+                    self.look(); // once more, for the last save
+                }
                 if open && now >= wsl_at {
                     self.wsl_shelves();
-                    wsl_at = now + Duration::from_secs(30);
+                    wsl_at = now + Duration::from_secs(10);
                 }
-                let more = (open || was_open) && self.code();
-                was_open = open || self.reading || more;
-                code_at = Instant::now() + if more { Duration::ZERO } else { Duration::from_secs(2) };
+                check_at = now + Duration::from_secs(2);
             }
-            if now >= ink_at {
-                ink_at = Instant::now() + self.maths();
+            if open && now >= look_at {
+                self.look();
+                look_at = Instant::now() + LOOK;
             }
-            if self.dirty && now >= save_at && self.data.save(&self.dir, &mut self.ink).is_ok() {
-                self.dirty = false;
-                save_at = now + Duration::from_secs(10);
+            if now >= save_at {
+                let mut book = self.book();
+                if book.dirty && book.save().is_ok() {
+                    book.dirty = false;
+                    save_at = now + Duration::from_secs(10);
+                }
             }
         }
-    }
-
-    fn tell(&self, news: News) {
-        let busy = match self.pages {
-            _ if self.reading => Some("reading your old code...".into()),
-            Some(n) => Some(format!("reading old maths: {n} pages left")),
-            None => None,
-        };
-        let _ = self.news.send(News { days: self.data.days.clone(), paused: self.data.paused(), busy, ..news });
     }
 
     fn windows_shelves(&mut self) {
@@ -128,114 +157,138 @@ impl Worker {
         for app in ["Code", "Code - Insiders"] {
             let root = home.join(app).join(r"User\History");
             if root.is_dir() {
-                self.shelves.push((app.into(), Shelf::new(root)));
+                self.shelves.push((None, Shelf::new(root, "")));
             }
         }
     }
 
     fn wsl_shelves(&mut self) {
-        for distro in win::wsl_running() {
-            if self.distros.contains(&distro) {
+        self.running = win::wsl_running();
+        for distro in &self.running {
+            if self.shelves.iter().any(|s| s.0.as_ref() == Some(distro)) {
                 continue;
             }
-            if let Some(home) = win::wsl_home(&distro) {
+            if let Some(home) = win::wsl_home(distro) {
                 let root = home.join(r".vscode-server\data\User\History");
                 if root.is_dir() {
-                    let (name, mut shelf) = (format!("WSL {distro}"), Shelf::new(root));
-                    if self.data.shelves.get(&name).is_none_or(|m| m.is_new()) {
-                        shelf.unpack(&win::wsl_history(&distro));
-                    }
-                    self.shelves.push((name, shelf));
-                    self.distros.push(distro);
+                    self.shelves.push((Some(distro.clone()), Shelf::new(root, win::wsl_disk(distro))));
                 }
             }
         }
     }
 
-    /// Returns true if there is more to read right away.
-    fn code(&mut self) -> bool {
-        let recent = Local::now().timestamp_millis() - JUST_NOW;
-        let mut news = News::default();
-        let (mut changed, mut more) = (false, false);
-        for (name, shelf) in &mut self.shelves {
-            // Unreachable for a moment (WSL shutting down) is not an error: nothing is lost.
-            let Ok(found) = shelf.scan(self.data.shelves.entry(name.clone()).or_default(), Duration::from_millis(400)) else { continue };
-            more |= found.more;
-            for s in found.saves {
+    fn look(&mut self) {
+        let mut found = Vec::new();
+        for (distro, shelf) in &mut self.shelves {
+            if distro.as_ref().is_none_or(|d| self.running.contains(d)) {
+                // Unreachable for a moment is not an error: the next scan finds the same.
+                found.extend(shelf.scan(&self.typing).unwrap_or_default());
+            }
+        }
+        let (mut news, mut changed) = (News::default(), false);
+        let mut book = self.book();
+        for s in found {
+            if book.data.wrote(Local::now().timestamp_millis(), s.lines, s.pasted) {
                 changed = true;
-                if self.data.wrote(s.at, s.lines, s.pasted) && s.at > recent && s.lines > 0 {
-                    news.lines += s.lines;
-                    news.file = Some(history::file_name(&s.folder).unwrap_or_else(|| "a new file".into()));
+                if s.lines > 0 {
+                    (news.lines, news.file) = (news.lines + s.lines, Some(s.file));
                 }
             }
         }
-        let done = self.reading && !more;
-        if changed || done {
-            self.dirty = true;
-            self.reading &= more;
-            self.tell(news);
+        if changed {
+            book.dirty = true;
+            book.tell(news);
         }
-        more
+    }
+}
+
+struct Maths {
+    book: Arc<Mutex<Book>>,
+    failures: u32,
+}
+
+impl Maths {
+    fn book(&self) -> MutexGuard<'_, Book> {
+        self.book.lock().unwrap()
     }
 
-    /// Reads at most one changed page, and says how long to leave OneNote alone afterwards.
-    fn maths(&mut self) -> Duration {
-        let pause = Duration::from_secs(3);
-        if !win::is_running(ONENOTE) {
-            if self.pages.take().is_some() {
-                self.tell(News::default());
+    fn run(mut self) {
+        let mut next = Instant::now();
+        // How often to look again soon: OneNote may need a moment to tell what was just written.
+        let mut tries = 0;
+        loop {
+            thread::sleep(Duration::from_millis(200));
+            if ONENOTE.contains(&win::in_front().as_str()) && win::idle() < REST {
+                (tries, next) = (3, Instant::now());
+                continue;
             }
-            return pause;
-        }
-        // Reading a full page holds OneNote up for a moment, so never while the pen is moving.
-        if win::idle() < Duration::from_secs(3) && ONENOTE.contains(&win::in_front().as_str()) {
-            return Duration::from_millis(500);
-        }
-        let began = Instant::now();
-        let left = match self.next_page() {
-            Ok(n) => {
-                self.failures = 0;
-                n
+            if Instant::now() < next {
+                continue;
             }
-            Err(_) => {
-                self.failures += 1;
-                if self.failures == 5 {
-                    self.tell(News { note: Some("OneNote isn't answering me. I'll keep trying.".into()), ..Default::default() });
+            if !win::is_running(ONENOTE) {
+                if self.book().pages.take().is_some() {
+                    self.book().tell(News::default());
                 }
-                return Duration::from_secs(10);
+                next = Instant::now() + Duration::from_secs(3);
+                continue;
             }
-        };
-        let took = began.elapsed();
-        if left > 0 { (took * 3).max(Duration::from_millis(500)) } else { (took * 20).clamp(Duration::from_secs(5), Duration::from_secs(30)) }
+            let began = Instant::now();
+            let result = self.next_page();
+            let took = began.elapsed();
+            next = Instant::now() + match result {
+                Err(_) => {
+                    self.failures += 1;
+                    if self.failures == 5 {
+                        self.book().tell(News { note: Some("OneNote isn't answering me. I'll keep trying.".into()), ..Default::default() });
+                    }
+                    Duration::from_secs(10)
+                }
+                Ok((live, left)) => {
+                    self.failures = 0;
+                    tries = if live > 0 { 0 } else { tries };
+                    if left > 0 {
+                        (took * 3).max(Duration::from_millis(500))
+                    } else if tries > 0 {
+                        tries -= 1;
+                        (took * 3).max(Duration::from_millis(1500))
+                    } else {
+                        (took * 20).clamp(Duration::from_secs(5), Duration::from_secs(30))
+                    }
+                }
+            };
+        }
     }
 
-    /// Returns how many pages are still waiting.
-    fn next_page(&mut self) -> windows::core::Result<usize> {
+    /// Reads at most one changed page. Returns how many strokes on it are new, and how many pages are
+    /// still waiting. The book stays free while OneNote thinks.
+    fn next_page(&mut self) -> windows::core::Result<(u32, usize)> {
         let app = OneNote::connect()?;
         let mut stale = ink::pages(&app.hierarchy()?).unwrap_or_default();
-        stale.retain(|p| self.data.pages.get(&p.id) != Some(&p.modified));
+        {
+            let book = self.book();
+            stale.retain(|p| book.data.pages.get(&p.id) != Some(&p.modified));
+        }
         stale.sort_by(|a, b| a.modified.cmp(&b.modified));
-        let was_busy = self.pages.is_some();
         let Some(page) = stale.pop() else {
-            if self.pages.take().is_some() {
-                self.tell(News::default());
+            let mut book = self.book();
+            if book.pages.take().is_some() {
+                book.tell(News::default());
             }
-            return Ok(0);
+            return Ok((0, 0));
         };
-        let strokes = self.ink.fresh(&app.page(&page.id)?).unwrap_or_default();
-        self.data.pages.insert(page.id, page.modified);
-        self.dirty = true;
+        let xml = app.page(&page.id)?;
+        let mut guard = self.book();
+        let book = &mut *guard;
+        let was_busy = book.pages.is_some();
+        let strokes = book.ink.fresh(&xml).unwrap_or_default();
+        book.data.pages.insert(page.id, page.modified);
+        book.dirty = true;
         let recent = Local::now().timestamp_millis() - JUST_NOW;
-        let mut live = 0;
-        for s in &strokes {
-            if self.data.scribbled(s.at, s.metres) && s.at > recent {
-                live += 1;
-            }
-        }
-        self.pages = (stale.len() > 1).then_some(stale.len());
+        let live = strokes.iter().filter(|s| book.data.scribbled(s.at, s.metres) && s.at > recent).count() as u32;
+        book.pages = (stale.len() > 1).then_some(stale.len());
         if !strokes.is_empty() || was_busy {
-            self.tell(News { scribbles: live, ..Default::default() });
+            book.tell(News { scribbles: live, ..Default::default() });
         }
-        Ok(stale.len())
+        Ok((live, stale.len()))
     }
 }

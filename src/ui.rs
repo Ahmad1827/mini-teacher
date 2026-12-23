@@ -1,7 +1,7 @@
 //! The card: the room with its numbers, the menu, and the history page. Pure drawing and hit-testing.
-use crate::{art::*, scene::{Scene, World, FLOOR, W}, store::{Bucket, Day}};
+use crate::{art::*, scene::{self, Scene, World, FLOOR, W}, store::{Bucket, Day}};
 
-pub const H: i32 = 150;
+pub const H: i32 = 160;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Page {
@@ -51,8 +51,12 @@ type Rect = (i32, i32, i32, i32);
 const PLOT_X: i32 = 9;
 const PLOT_W: i32 = 182;
 const PLOT_H: i32 = 26;
-const CHARTS: [i32; 2] = [34, 84];
-const SMALL: (i32, i32) = (112, 114);
+const CHARTS: [i32; 2] = [36, 90];
+/// The height of the numbers under the small version.
+const PLATE: i32 = 24;
+const SMALL: (i32, i32) = (scene::SMALL.0, scene::SMALL.1 + PLATE);
+/// The buttons at the bottom.
+const FOOT: i32 = FLOOR + 8;
 
 impl Ui {
     pub fn size(&self) -> (i32, i32) {
@@ -62,16 +66,16 @@ impl Ui {
     pub fn buttons(&self, f: &Facts, scene: &Scene) -> Vec<(Rect, Act)> {
         match self.page {
             Page::Room => {
-                let x = if scene.at_desk() { 94 } else { 166 };
+                let pet = if scene.at_desk() { (78, 84, 34, 34) } else { (154, 100, 36, 22) };
                 vec![
                     ((180, 5, 14, 13), Act::Go(Page::Menu)),
-                    ((8, 131, 15, 13), Act::Pause),
-                    ((26, 131, 15, 13), Act::Go(Page::Small)),
+                    ((8, FOOT, 15, 13), Act::Pause),
+                    ((26, FOOT, 15, 13), Act::Go(Page::Small)),
                     ((106, 21, 88, 42), Act::Go(Page::Days)),
-                    ((x, 74, 30, 38), Act::Pet),
+                    (pet, Act::Pet),
                 ]
             }
-            Page::Small => vec![((96, 90, 14, 13), Act::Go(Page::Room)), ((68, 42, 32, 38), Act::Pet)],
+            Page::Small => vec![((96, 90, 14, 13), Act::Go(Page::Room)), ((74, 39, 34, 34), Act::Pet)],
             Page::Menu => {
                 let mut v = vec![((W - 15, 1, 14, 13), Act::Go(Page::Room))];
                 v.extend(f.menu.iter().enumerate().map(|(i, m)| ((4, 18 + i as i32 * 14, W - 8, 14), m.1)));
@@ -133,7 +137,7 @@ impl Ui {
         c.text(9, 7, "today", BLACK);
         for (y, n, what) in [(17, f.today.lines, "line"), (33, f.today.scribbles, "scribble")] {
             let x = c.big(9, y, &group(n as u64), BLACK);
-            c.text(x + 3, y + 4, &plural(n, what), BLACK);
+            c.text(x + 3, y + 4, &fit(&plural(n, what), 103 - x), BLACK); // up to the chalkboard
         }
         // the chalkboard
         c.fill(106, 21, 88, 42, WHITE);
@@ -159,17 +163,16 @@ impl Ui {
         for (i, icon) in [(0, "menu"), (1, if world.paused { "play" } else { "pause" }), (2, "less")] {
             self.button(c, b[i].0, icon, self.hot == Some(i));
         }
-        c.text(47, 135, &fit(&f.status, W - 55), BLACK);
+        c.text(47, FOOT + 4, &fit(&f.status, W - 55), BLACK);
         if let Some(text) = &scene.bubble {
-            let bottom = if scene.act == crate::scene::Act::Cheer { 64 } else { 71 };
-            // left of the chalkboard when the cat is at its desk
-            if scene.at_desk() { speech(c, text, 101, bottom, 107) } else { speech(c, text, 178, 80, W - 3) }
+            // between the numbers and the cat's ears, or on the free wall when it is not at its desk
+            if scene.at_desk() { speech(c, text, 91, 78, 104) } else { speech(c, text, 137, 98, 152) }
         }
     }
 
     fn small(&self, f: &Facts, scene: &Scene, world: &World) -> Canvas {
         let mut c = Canvas::new(SMALL.0, SMALL.1);
-        c.paste(0, 28, &scene.draw_small());
+        c.paste(0, 0, &scene.draw_small());
         c.outline();
         let rows = if world.paused { ["paused".to_string(), String::new()] } else { [(f.today.lines, "line"), (f.today.scribbles, "scribble")].map(|(n, what)| format!("{} {}", group(n as u64), plural(n, what))) };
         c.card(0, 90, 94, 23);
@@ -178,7 +181,7 @@ impl Ui {
         }
         self.button(&mut c, (96, 90, 14, 13), "more", self.hot == Some(0));
         if let Some(text) = &scene.bubble {
-            speech(&mut c, text, 77, if scene.act == crate::scene::Act::Cheer { 34 } else { 42 }, SMALL.0);
+            speech(&mut c, text, 91 - scene::SMALL_X, 78 - (FLOOR + 2 - scene::SMALL.1), 104 - scene::SMALL_X);
         }
         c
     }
@@ -244,7 +247,7 @@ impl Ui {
         let marks: Vec<u32> = f.buckets.iter().map(|b| b.day.scribbles).collect();
         self.chart(c, CHARTS[0], "Code", &lines, f, |d| format!("{} {}", group(d.lines as u64), plural(d.lines, "line")));
         self.chart(c, CHARTS[1], "Maths", &marks, f, |d| format!("{} {}, ~{}", group(d.scribbles as u64), plural(d.scribbles, "scribble"), length(d.metres)));
-        c.text(PLOT_X, 136, &fit(&f.since, PLOT_W), BLACK);
+        c.text(PLOT_X, 145, &fit(&f.since, PLOT_W), BLACK);
     }
 
     fn chart(&self, c: &mut Canvas, top: i32, title: &str, values: &[u32], f: &Facts, say: impl Fn(&Day) -> String) {
@@ -293,7 +296,10 @@ impl Ui {
 }
 
 fn speech(c: &mut Canvas, text: &str, at: i32, bottom: i32, right: i32) {
-    let lines = wrap(text, 100);
+    let mut lines = wrap(text, 91);
+    if lines.len() > 2 {
+        lines = vec![lines[0].clone(), fit(&lines[1..].join(" "), 91)];
+    }
     let w = lines.iter().map(|l| text_width(l)).max().unwrap_or(0) + 11;
     let h = lines.len() as i32 * 10 + 4;
     let y = (bottom - h).max(0);
@@ -333,7 +339,6 @@ pub fn length(metres: f64) -> String {
     if metres >= 1000.0 { format!("{:.1} km", metres / 1000.0) } else { format!("{metres:.0} m") }
 }
 
-const _: () = assert!(FLOOR < H);
 
 #[cfg(test)]
 mod tests {
@@ -343,6 +348,26 @@ mod tests {
         assert_eq!((group(7).as_str(), group(1234567).as_str()), ("7", "1,234,567"));
         assert_eq!((length(63.7).as_str(), length(7240.0).as_str()), ("64 m", "7.2 km"));
         assert_eq!((plural(1, "line").as_str(), plural(0, "line").as_str()), ("line", "lines"));
+    }
+    #[test]
+    fn speech_covers_neither_the_numbers_nor_the_cat() {
+        let day = World { focus: scene::Focus::Code, idle: 0.0, hour: 12, winter: false, paused: false, small: false };
+        for text in ["Hi! We start from zero.", "Break time! Nothing counts.", "OneNote isn't answering me. I'll keep trying.", "1,000 scribbles!", "Close the old one in Excel first.", "Windows said no: some very long story about permissions and policies."] {
+            let mut c = Canvas::new(W, H);
+            speech(&mut c, text, 91, 78, 104);
+            let drawn = |x: i32, y: i32| c.get(x, y) != CLEAR;
+            assert!((0..W).all(|x| (0..46).all(|y| !drawn(x, y))), "{text} is over the numbers");
+            assert!((104..W).all(|x| (0..H).all(|y| !drawn(x, y))), "{text} is over the chalkboard");
+            let mut s = Scene::default();
+            for i in 0..200 {
+                if i == 60 { s.cheer(); }
+                s.step(&day);
+                let mut cat = Canvas::new(W, H);
+                s.cat(&mut cat);
+                let hit = (0..W * H).find(|i| drawn(i % W, i / W) && cat.get(i % W, i / W) != CLEAR);
+                assert_eq!(hit.map(|i| (i % W, i / W)), None, "{text} is over the cat, step {i}");
+            }
+        }
     }
     #[test]
     fn the_chalkboard_holds_the_biggest_numbers() {
